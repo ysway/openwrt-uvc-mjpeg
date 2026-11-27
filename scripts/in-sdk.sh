@@ -21,7 +21,7 @@ cd "$build"
 
 mkdir usb
 if [[ -d /libusb-source ]]; then
-    cp -R /libusb-source/. usb/
+    cp -R --preserve=timestamps /libusb-source/. usb/
 else
     tar -xf /sources/libusb-1.0.29.tar.bz2 -C usb --strip-components=1
 fi
