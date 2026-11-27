@@ -536,8 +536,10 @@ static void request_stop(struct http_server *server)
             shutdown(server->clients[i].fd, SHUT_RDWR);
     }
     notify_video(server);
-    const uint64_t wake = 1;
-    write(server->wake_accept, &wake, sizeof(wake));
+    int wake_result;
+    do {
+        wake_result = eventfd_write(server->wake_accept, 1);
+    } while (wake_result < 0 && errno == EINTR);
 }
 
 static void *accept_clients(void *opaque)

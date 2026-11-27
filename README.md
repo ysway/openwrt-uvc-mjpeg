@@ -50,7 +50,7 @@ docker run -d --name uvc-mjpeg --restart unless-stopped \
   --mount type=bind,src=/dev/bus/usb,dst=/dev/bus/usb,readonly \
   --device-cgroup-rule 'c 189:* rw' \
   --publish 192.168.1.1:18082:8080 \
-  ghcr.io/ysway/openwrt-uvc-mjpeg:v0.1.3-rc.2 --bind 0.0.0.0 --audio
+  ghcr.io/ysway/openwrt-uvc-mjpeg:v0.1.3-rc.3 --bind 0.0.0.0 --audio
 ```
 
 浏览器打开 `http://192.168.1.1:18082/` 可看画面。用 VLC 或 FFplay 打开 `http://192.168.1.1:18082/av.mkv` 可同时听麦克风。HTTP 无鉴权，可将发布地址绑定到 `127.0.0.1` 并通过 SSH 转发访问。
