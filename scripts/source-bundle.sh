@@ -12,7 +12,7 @@ PACK_WITH_UPX=0 bash "$root/scripts/fetch.sh" "$cache"
 bundle=uvc-mjpeg-$version-source
 temporary=$(mktemp -d)
 trap 'rm -rf -- "$temporary"' EXIT
-git -C "$root" archive --prefix="$bundle/" HEAD | tar -xf - -C "$temporary"
+git -C "$root" archive --prefix="$bundle/" "refs/tags/$version" | tar -xf - -C "$temporary"
 vendor="$temporary/$bundle/vendor"
 mkdir -p "$vendor"
 for archive in libusb-1.0.29.tar.bz2 libuvc-0.0.9.tar.gz; do

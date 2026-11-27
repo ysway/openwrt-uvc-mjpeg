@@ -1,7 +1,7 @@
-aarch64_cortex-a53 24.10.4
-arm_cortex-a7 25.12.5
-i386_pentium4 24.10.4
-mips_24kc 25.12.5
-mipsel_24kc_24kf 25.12.5
-riscv64_generic 25.12.5
-x86_64 25.12.5
+aarch64_cortex-a53 24.10.4 linux/arm64
+arm_cortex-a7 25.12.5 linux/arm/v7
+i386_pentium4 24.10.4 linux/386
+mips_24kc 25.12.5 linux/mips
+mipsel_24kc_24kf 25.12.5 linux/mipsle
+riscv64_generic 25.12.5 linux/riscv64
+x86_64 25.12.5 linux/amd64

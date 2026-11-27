@@ -74,3 +74,40 @@ jobs:
             sha256sum uvc-mjpeg-* > SHA256SUMS
           )
           gh release create "$VERSION" --verify-tag --notes-from-tag dist/*
+
+  image:
+    name: Publish Docker image to GHCR
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare the verified release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          gh release download "$VERSION" --dir dist
+          (cd dist && sha256sum --check SHA256SUMS)
+          bash scripts/image-context.sh "$VERSION" dist image
+      - name: Publish the platform index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          platforms=$(awk '{print $3}' scripts/targets.txt | paste -sd, -)
+          tags=(--tag "$image:$VERSION")
+          if [[ $VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            tags+=(--tag "$image:latest")
+          fi
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --driver docker-container --use
+          docker buildx build --platform "$platforms" --provenance=false \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            "${tags[@]}" --push image

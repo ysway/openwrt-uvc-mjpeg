@@ -32,6 +32,23 @@ ffplay http://192.168.1.1:8080/av.mkv
 
 默认监听 `127.0.0.1:8080`、分辨率为 640×480、帧率为 30。HTTP 无鉴权，可用 SSH 转发访问默认监听地址，例如 `ssh -N -L 8080:127.0.0.1:8080 root@192.168.1.1`。用 `--list` 查看摄像头提供的 MJPEG 模式。音频支持 USB Audio Class 1.0 Type I PCM16 麦克风。
 
+## Docker 后台运行
+
+把 `192.168.1.1` 替换为宿主机的 LAN 地址。默认选择第一台 UVC 摄像头，也可追加 `--device VID:PID` 指定设备。
+
+```sh
+docker run -d --name uvc-mjpeg --restart unless-stopped \
+  --read-only --cap-drop ALL \
+  --mount type=bind,src=/dev/bus/usb,dst=/dev/bus/usb,readonly \
+  --device-cgroup-rule 'c 189:* rw' \
+  --publish 192.168.1.1:18082:8080 \
+  ghcr.io/ysway/openwrt-uvc-mjpeg:v0.1.2 --bind 0.0.0.0 --audio
+```
+
+浏览器打开 `http://192.168.1.1:18082/` 可看画面。用 VLC 或 FFplay 打开 `http://192.168.1.1:18082/av.mkv` 可同时听麦克风。HTTP 无鉴权，可将发布地址绑定到 `127.0.0.1` 并通过 SSH 转发访问。
+
+`docker logs uvc-mjpeg` 查看采集日志，`docker stop uvc-mjpeg` 停止采集。镜像平台见 [SDK 目标列表](scripts/targets.txt)，稳定版本同时发布到 GHCR 的 `latest` 标签。
+
 ## 构建
 
 在 Linux 或 WSL 里使用 Docker。脚本参考了 [openwrt-aria2-next](https://github.com/ysway/openwrt-aria2-next) 的 OpenWrt SDK 容器和矩阵构建方式。GitHub Actions 按 [SDK 目标列表](scripts/targets.txt) 构建，检查 ELF 没有动态解释器或动态依赖，再使用 UPX 压缩并校验。推送版本标签后，工作流会发布二进制、SHA256SUMS 和对应源码包。
