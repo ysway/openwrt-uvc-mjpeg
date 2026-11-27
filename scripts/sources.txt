@@ -1,0 +1,3 @@
+5977fc950f8d1395ccea9bd48c06b3f808fd3c2c961b44b0c2e6e29fc3a70a85 libusb-1.0.29.tar.bz2 https://github.com/libusb/libusb/releases/download/v1.0.29/libusb-1.0.29.tar.bz2
+825775b21b8558ac2afcbc2561ab1e5081898c9b0296673fcaa7cabb6e94078e libuvc-0.0.9.tar.gz https://codeload.github.com/libuvc/libuvc/tar.gz/refs/tags/v0.0.9
+a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad upx-5.3.1-amd64_linux.tar.xz https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-amd64_linux.tar.xz
