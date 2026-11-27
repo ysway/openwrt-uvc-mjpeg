@@ -24,6 +24,8 @@ jobs:
         run: |
           matrix=$(awk '{print $1}' scripts/targets.txt | jq -Rsc 'split("\n") | map(select(length > 0))')
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+      - name: Test HTTP streaming without a camera
+        run: python3 tests/http_smoke.py
 
   build:
     name: Build ${{ matrix.target }}
@@ -73,7 +75,11 @@ jobs:
             cd dist
             sha256sum uvc-mjpeg-* > SHA256SUMS
           )
-          gh release create "$VERSION" --verify-tag --notes-from-tag dist/*
+          options=()
+          if [[ $VERSION == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$VERSION" --verify-tag --notes-from-tag "${options[@]}" dist/*
 
   image:
     name: Publish Docker image to GHCR

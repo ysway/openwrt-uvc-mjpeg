@@ -22,7 +22,7 @@ static volatile sig_atomic_t interrupted;
 
 struct config {
     int vid, pid, width, height, fps;
-    unsigned port;
+    unsigned port, max_clients;
     const char *address;
     bool list, check, audio;
 };
@@ -39,6 +39,7 @@ static void usage(FILE *out)
           "  -f, --fps FPS         Advertised frame rate (default 30)\n"
           "  -b, --bind IPV4       Listen address (default 127.0.0.1)\n"
           "  -p, --port PORT       Listen port (default 8080)\n"
+          "  -n, --max-clients N   Concurrent HTTP connections (1-32, default 8)\n"
           "  -h, --help            Show this help\n"
           "\n"
           "HTTP endpoints: /, /stream.mjpg, /snapshot.jpg, /av.mkv (with --audio)\n", out);
@@ -81,11 +82,12 @@ static int parse_args(int argc, char **argv, struct config *config)
         { "fps", required_argument, NULL, 'f' },
         { "bind", required_argument, NULL, 'b' },
         { "port", required_argument, NULL, 'p' },
+        { "max-clients", required_argument, NULL, 'n' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 }
     };
     int option;
-    while ((option = getopt_long(argc, argv, "d:lcaW:H:f:b:p:h", options, NULL)) != -1) {
+    while ((option = getopt_long(argc, argv, "d:lcaW:H:f:b:p:n:h", options, NULL)) != -1) {
         switch (option) {
         case 'd':
             if (!parse_usb_id(optarg, config))
@@ -109,6 +111,10 @@ static int parse_args(int argc, char **argv, struct config *config)
             break;
         case 'p':
             if (!(config->port = (unsigned)positive_number(optarg, 65535)))
+                return -1;
+            break;
+        case 'n':
+            if (!(config->max_clients = (unsigned)positive_number(optarg, HTTP_MAX_CLIENTS)))
                 return -1;
             break;
         case 'h': return 1;
@@ -210,8 +216,10 @@ static size_t jpeg_length(const uvc_frame_t *frame)
     return jpeg[length - 2] == 0xff && jpeg[length - 1] == 0xd9 ? length : 0;
 }
 
-static int capture(uvc_device_handle_t *camera, const struct config *config)
+static int capture(uvc_device_handle_t *camera, const struct config *config, struct http_capture *session)
 {
+    if (session && !http_capture_wanted(session))
+        return 0;
     uvc_stream_ctrl_t ctrl = { 0 };
     uvc_error_t error = uvc_get_stream_ctrl_format_size(camera, &ctrl, UVC_FRAME_FORMAT_MJPEG,
                                                        config->width, config->height, config->fps);
@@ -234,7 +242,6 @@ static int capture(uvc_device_handle_t *camera, const struct config *config)
         return 1;
     }
     int status = 1;
-    struct http_server *server = NULL;
     struct usb_microphone *mic = NULL;
     error = uvc_stream_start(stream, NULL, NULL, 0);
     if (error < 0) {
@@ -248,25 +255,15 @@ static int capture(uvc_device_handle_t *camera, const struct config *config)
         if (!mic)
             goto done;
     }
-    if (!config->check) {
-        server = http_start(config->address, config->port, &format);
-        if (!server) {
-            perror("Starting HTTP listener");
-            goto done;
-        }
-        fprintf(stderr, "HTTP MJPEG on http://%s:%u/stream.mjpg\n", config->address, config->port);
-    }
-    if (mic) {
-        if (mic_start(mic, server ? http_publish_pcm : NULL, server) < 0)
-            goto done;
-        if (server)
-            fprintf(stderr, "HTTP MJPEG + PCM on http://%s:%u/av.mkv\n", config->address, config->port);
-    }
+    if (session && !http_capture_setup(session, &format))
+        goto done;
+    if (mic && mic_start(mic, session ? http_publish_pcm : NULL, session) < 0)
+        goto done;
     bool received_frame = false;
     time_t last_frame = monotonic_seconds();
     time_t last_audio = last_frame;
     uint64_t pcm_bytes = 0;
-    while (!interrupted) {
+    while (!interrupted && (!session || http_capture_wanted(session))) {
         uvc_frame_t *frame = NULL;
         error = uvc_stream_get_frame(stream, &frame, 200000);
         if (error < 0 && error != UVC_ERROR_TIMEOUT) {
@@ -296,7 +293,7 @@ static int capture(uvc_device_handle_t *camera, const struct config *config)
                         10000000.0 / ctrl.dwFrameInterval, length);
                 received_frame = true;
             }
-            if (server && http_publish(server, frame->data, length) < 0) {
+            if (session && http_publish(session, frame->data, length) < 0) {
                 perror("Storing JPEG");
                 break;
             }
@@ -304,26 +301,78 @@ static int capture(uvc_device_handle_t *camera, const struct config *config)
             fputs("No complete JPEG received for 10 seconds.\n", stderr);
             break;
         }
-        if (config->check && received_frame && (!mic || pcm_bytes)) {
+        if (!session && received_frame && (!mic || pcm_bytes)) {
             status = 0;
             break;
         }
     }
-    if (interrupted && !config->check)
-        status = 0;
 done:
     if (mic)
         mic_close(mic);
-    if (server)
-        http_stop(server);
     uvc_stream_close(stream);
     return status;
 }
 
+static int run_camera(const struct config *config, struct http_capture *session)
+{
+    uvc_context_t *context;
+    uvc_error_t error = uvc_init(&context, NULL);
+    if (error < 0) {
+        uvc_perror(error, "Initializing USB");
+        return 1;
+    }
+    int status = 1;
+    if (config->list) {
+        status = list_devices(context, config);
+    } else {
+        uvc_device_t *device;
+        error = uvc_find_device(context, &device, config->vid, config->pid, NULL);
+        if (error < 0) {
+            uvc_perror(error, "Finding UVC camera (check /dev/bus/usb and USB permissions)");
+        } else {
+            uvc_device_handle_t *camera;
+            error = uvc_open(device, &camera);
+            if (error < 0) {
+                uvc_perror(error, "Opening UVC camera");
+            } else {
+                status = capture(camera, config, session);
+                uvc_close(camera);
+            }
+            uvc_unref_device(device);
+        }
+    }
+    uvc_exit(context);
+    return status;
+}
+
+static int run_server(const struct config *config)
+{
+    struct http_server *server = http_start(config->address, config->port, config->audio,
+                                           config->max_clients);
+    if (!server) {
+        perror("Starting HTTP listener");
+        return 1;
+    }
+    fprintf(stderr, "HTTP MJPEG on http://%s:%u/stream.mjpg (on demand)\n",
+            config->address, config->port);
+    if (config->audio)
+        fprintf(stderr, "HTTP MJPEG + PCM on http://%s:%u/av.mkv\n", config->address, config->port);
+    while (!interrupted) {
+        struct http_capture session = { .server = server, .generation = http_wait_for_capture(server) };
+        if (!session.generation || interrupted)
+            continue;
+        if (http_capture_wanted(&session))
+            run_camera(config, &session);
+        http_capture_finished(&session);
+    }
+    http_stop(server);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    struct config config = { .width = 640, .height = 480, .fps = 30,
-                             .port = 8080, .address = "127.0.0.1" };
+    struct config config = { .width = 640, .height = 480, .fps = 30, .port = 8080,
+                             .address = "127.0.0.1", .max_clients = HTTP_DEFAULT_CLIENTS };
     int args = parse_args(argc, argv, &config);
     if (args) {
         if (args < 0)
@@ -337,32 +386,5 @@ int main(int argc, char **argv)
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
 
-    uvc_context_t *context;
-    uvc_error_t error = uvc_init(&context, NULL);
-    if (error < 0) {
-        uvc_perror(error, "Initializing USB");
-        return 1;
-    }
-    int status = 1;
-    if (config.list) {
-        status = list_devices(context, &config);
-    } else {
-        uvc_device_t *device;
-        error = uvc_find_device(context, &device, config.vid, config.pid, NULL);
-        if (error < 0) {
-            uvc_perror(error, "Finding UVC camera (check /dev/bus/usb and USB permissions)");
-        } else {
-            uvc_device_handle_t *camera;
-            error = uvc_open(device, &camera);
-            if (error < 0) {
-                uvc_perror(error, "Opening UVC camera");
-            } else {
-                status = capture(camera, &config);
-                uvc_close(camera);
-            }
-            uvc_unref_device(device);
-        }
-    }
-    uvc_exit(context);
-    return status;
+    return config.list || config.check ? run_camera(&config, NULL) : run_server(&config);
 }

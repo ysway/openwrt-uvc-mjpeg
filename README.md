@@ -32,9 +32,15 @@ ffplay http://192.168.1.1:8080/av.mkv
 
 默认监听 `127.0.0.1:8080`、分辨率为 640×480、帧率为 30。HTTP 无鉴权，可用 SSH 转发访问默认监听地址，例如 `ssh -N -L 8080:127.0.0.1:8080 root@192.168.1.1`。用 `--list` 查看摄像头提供的 MJPEG 模式。音频支持 USB Audio Class 1.0 Type I PCM16 麦克风。
 
+## 按需采集与多个客户端
+
+HTTP 服务启动时等待媒体请求。第一次请求 `/stream.mjpg`、`/snapshot.jpg` 或启用音频时的 `/av.mkv` 才打开 USB。并发的媒体请求共用一次采集和 JPEG 缓冲区，最后一个请求结束后释放 USB 和采集缓冲。摄像头暂时不可用时，媒体请求返回 HTTP 503，服务会在下一次请求时重新尝试。浏览器加载预览页后会另外请求 MJPEG。
+
+用 `--max-clients N` 设置并发 HTTP 连接上限，默认 8，可设为 1 至 32。每个客户端只发送最新可用的 JPEG，一帧持续 3 秒发不完时关闭该连接。HTTP 为每位观众单独发送数据，多位观众仍会叠加出口带宽。
+
 ## Docker 后台运行
 
-把 `192.168.1.1` 替换为宿主机的 LAN 地址。默认选择第一台 UVC 摄像头，也可追加 `--device VID:PID` 指定设备。
+下面使用支持按需采集的预览版镜像。把 `192.168.1.1` 替换为宿主机的 LAN 地址。默认选择第一台 UVC 摄像头，也可追加 `--device VID:PID` 指定设备。
 
 ```sh
 docker run -d --name uvc-mjpeg --restart unless-stopped \
@@ -42,7 +48,7 @@ docker run -d --name uvc-mjpeg --restart unless-stopped \
   --mount type=bind,src=/dev/bus/usb,dst=/dev/bus/usb,readonly \
   --device-cgroup-rule 'c 189:* rw' \
   --publish 192.168.1.1:18082:8080 \
-  ghcr.io/ysway/openwrt-uvc-mjpeg:v0.1.2 --bind 0.0.0.0 --audio
+  ghcr.io/ysway/openwrt-uvc-mjpeg:v0.1.3-rc.1 --bind 0.0.0.0 --audio
 ```
 
 浏览器打开 `http://192.168.1.1:18082/` 可看画面。用 VLC 或 FFplay 打开 `http://192.168.1.1:18082/av.mkv` 可同时听麦克风。HTTP 无鉴权，可将发布地址绑定到 `127.0.0.1` 并通过 SSH 转发访问。
