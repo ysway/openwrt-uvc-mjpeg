@@ -216,6 +216,20 @@ static size_t jpeg_length(const uvc_frame_t *frame)
     return jpeg[length - 2] == 0xff && jpeg[length - 1] == 0xd9 ? length : 0;
 }
 
+static struct usb_microphone *start_audio(uvc_device_handle_t *camera, struct mkv_format *format,
+                                         struct http_audio *audio)
+{
+    struct usb_microphone *mic = mic_open(uvc_get_libusb_handle(camera), &format->rate,
+                                          &format->channels);
+    if (!mic)
+        return NULL;
+    if ((!audio || http_audio_setup(audio, format->rate, format->channels)) &&
+        mic_start(mic, audio ? http_publish_pcm : NULL, audio) == 0)
+        return mic;
+    mic_close(mic);
+    return NULL;
+}
+
 static int capture(uvc_device_handle_t *camera, const struct config *config, struct http_capture *session)
 {
     if (session && !http_capture_wanted(session))
@@ -243,27 +257,41 @@ static int capture(uvc_device_handle_t *camera, const struct config *config, str
     }
     int status = 1;
     struct usb_microphone *mic = NULL;
+    struct http_audio audio = { .capture = session };
+    struct mkv_format format = { .width = (unsigned)config->width, .height = (unsigned)config->height,
+                                 .frame_interval = ctrl.dwFrameInterval };
+    if (session && !http_capture_setup(session, &format))
+        goto done;
     error = uvc_stream_start(stream, NULL, NULL, 0);
     if (error < 0) {
         uvc_perror(error, "Starting USB video transfers");
         goto done;
     }
-    struct mkv_format format = { .width = (unsigned)config->width, .height = (unsigned)config->height,
-                                 .frame_interval = ctrl.dwFrameInterval };
-    if (config->audio) {
-        mic = mic_open(uvc_get_libusb_handle(camera), &format.rate, &format.channels);
+    if (!session && config->audio) {
+        mic = start_audio(camera, &format, NULL);
         if (!mic)
             goto done;
     }
-    if (session && !http_capture_setup(session, &format))
-        goto done;
-    if (mic && mic_start(mic, session ? http_publish_pcm : NULL, session) < 0)
-        goto done;
     bool received_frame = false;
     time_t last_frame = monotonic_seconds();
     time_t last_audio = last_frame;
     uint64_t pcm_bytes = 0;
     while (!interrupted && (!session || http_capture_wanted(session))) {
+        if (session && config->audio) {
+            uint64_t requested = http_audio_requested(session);
+            if (mic && requested != audio.generation) {
+                mic_close(mic);
+                mic = NULL;
+            }
+            if (!mic && requested) {
+                audio.generation = requested;
+                mic = start_audio(camera, &format, &audio);
+                if (!mic)
+                    http_audio_failed(&audio);
+                last_audio = monotonic_seconds();
+                pcm_bytes = 0;
+            }
+        }
         uvc_frame_t *frame = NULL;
         error = uvc_stream_get_frame(stream, &frame, 200000);
         if (error < 0 && error != UVC_ERROR_TIMEOUT) {
@@ -281,7 +309,11 @@ static int capture(uvc_device_handle_t *camera, const struct config *config, str
                 last_audio = now;
             } else if (now - last_audio >= FRAME_TIMEOUT_SECONDS) {
                 fputs("No USB PCM audio received for 10 seconds.\n", stderr);
-                break;
+                if (!session)
+                    break;
+                mic_close(mic);
+                mic = NULL;
+                http_audio_failed(&audio);
             }
         }
         size_t length = jpeg_length(frame);
@@ -360,7 +392,7 @@ static int run_server(const struct config *config)
     while (!interrupted) {
         struct http_capture session = { .server = server, .generation = http_wait_for_capture(server) };
         if (!session.generation || interrupted)
-            continue;
+            break;
         if (http_capture_wanted(&session))
             run_camera(config, &session);
         http_capture_finished(&session);

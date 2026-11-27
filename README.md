@@ -36,7 +36,9 @@ ffplay http://192.168.1.1:8080/av.mkv
 
 HTTP 服务启动时等待媒体请求。第一次请求 `/stream.mjpg`、`/snapshot.jpg` 或启用音频时的 `/av.mkv` 才打开 USB。并发的媒体请求共用一次采集和 JPEG 缓冲区，最后一个请求结束后释放 USB 和采集缓冲。摄像头暂时不可用时，媒体请求返回 HTTP 503，服务会在下一次请求时重新尝试。浏览器加载预览页后会另外请求 MJPEG。
 
-用 `--max-clients N` 设置并发 HTTP 连接上限，默认 8，可设为 1 至 32。每个客户端只发送最新可用的 JPEG，一帧持续 3 秒发不完时关闭该连接。HTTP 为每位观众单独发送数据，多位观众仍会叠加出口带宽。
+启用 `--audio` 后，首个 `/av.mkv` 请求才启动麦克风，最后一个音视频请求结束后释放音频接口。麦克风启动失败时，音视频请求返回 HTTP 503，视频请求仍可正常工作。
+
+用 `--max-clients N` 设置并发 HTTP 连接上限，默认 8，可设为 1 至 32。视频跳过未取走的旧帧，音频跳过应用队列内超过 150 毫秒的积压块。Linux 支持 `TCP_NOTSENT_LOWAT` 时，每条连接会把该阈值设为 32 KiB，以限制 TCP 尚未发出的积压。整帧持续 3 秒发不完时关闭该连接。HTTP 为每位观众单独发送数据，多位观众仍会叠加出口带宽。
 
 ## Docker 后台运行
 
@@ -48,7 +50,7 @@ docker run -d --name uvc-mjpeg --restart unless-stopped \
   --mount type=bind,src=/dev/bus/usb,dst=/dev/bus/usb,readonly \
   --device-cgroup-rule 'c 189:* rw' \
   --publish 192.168.1.1:18082:8080 \
-  ghcr.io/ysway/openwrt-uvc-mjpeg:v0.1.3-rc.1 --bind 0.0.0.0 --audio
+  ghcr.io/ysway/openwrt-uvc-mjpeg:v0.1.3-rc.2 --bind 0.0.0.0 --audio
 ```
 
 浏览器打开 `http://192.168.1.1:18082/` 可看画面。用 VLC 或 FFplay 打开 `http://192.168.1.1:18082/av.mkv` 可同时听麦克风。HTTP 无鉴权，可将发布地址绑定到 `127.0.0.1` 并通过 SSH 转发访问。

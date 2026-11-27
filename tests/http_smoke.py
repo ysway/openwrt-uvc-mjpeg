@@ -60,12 +60,18 @@ def verify(port, events):
         with request("/stream.mjpg") as fast:
             assert fast.status == 200
             inspect_frame(fast, 3)
+            with request("/av.mkv") as missing_audio:
+                assert missing_audio.status == 503
+            expect("audio failed")
+            inspect_frame(fast, 3)
             with request("/av.mkv") as av:
                 assert av.status == 200
+                expect("audio start")
                 header = av.read(512)
                 assert header.startswith(b"\x1a\x45\xdf\xa3") and b"A_PCM/INT/LIT" in header
                 with request("/snapshot.jpg") as over_limit:
                     assert over_limit.status == 503
+            expect("audio stop")
             until = time.monotonic() + 3.5
             frames = 0
             while time.monotonic() < until:
@@ -126,7 +132,7 @@ def main():
             fixture.wait(timeout=5)
             reader.join(timeout=5)
         assert fixture.returncode == 0, fixture.returncode
-    print("HTTP demand, shared capture, admission limit and slow-client timeout passed.")
+    print("HTTP demand, shared video, independent audio and slow-client timeout passed.")
 
 
 if __name__ == "__main__":

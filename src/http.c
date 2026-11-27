@@ -4,13 +4,17 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -21,15 +25,16 @@ enum {
     SEND_TIMEOUT_MS = 3000,
     WAIT_INTERVAL_MS = 200,
     SEND_BUFFER_BYTES = 64 * 1024,
+    UNSENT_LOW_WATER_BYTES = 32 * 1024,
+    PCM_MAX_DELAY_MS = 150,
     PCM_PERIODS = 64
 };
 
 struct client {
     struct http_server *server;
     int fd;
-    uint64_t generation;
+    uint64_t generation, audio_generation;
     int64_t next_peer_check;
-    bool wants_audio;
 };
 
 struct media {
@@ -48,14 +53,15 @@ struct jpeg_slot {
 };
 
 struct http_server {
-    int listener;
+    int listener, wake_accept, signals;
+    sigset_t original_mask;
     pthread_t accept_thread;
     pthread_mutex_t mutex;
     pthread_cond_t changed, video_changed;
     struct client clients[HTTP_MAX_CLIENTS];
     unsigned max_clients, active_clients, viewers, audio_viewers;
     bool stopping, audio;
-    uint64_t generation;
+    uint64_t generation, audio_generation;
     struct mkv_format format;
     struct jpeg_slot jpeg[HTTP_MAX_CLIENTS + 1];
     struct jpeg_slot *video;
@@ -187,10 +193,24 @@ static bool capture_wanted(const struct http_server *server, uint64_t generation
     return !server->stopping && server->viewers && server->generation == generation;
 }
 
+static bool current_viewer(const struct client *client)
+{
+    const struct http_server *server = client->server;
+    return server->viewers && client->generation == server->generation &&
+           (!client->audio_generation ||
+            (server->audio_viewers && client->audio_generation == server->audio_generation));
+}
+
+static bool audio_wanted(const struct http_server *server, const struct http_audio *audio)
+{
+    return capture_wanted(server, audio->capture->generation) &&
+           server->audio_viewers && audio->generation == server->audio_generation;
+}
+
 static bool wait_for_viewer(struct client *client)
 {
     struct http_server *server = client->server;
-    wait_for_change(server, client->wants_audio ? &server->changed : &server->video_changed);
+    wait_for_change(server, client->audio_generation ? &server->changed : &server->video_changed);
     int64_t now = now_ms();
     if (now < client->next_peer_check)
         return true;
@@ -214,6 +234,8 @@ static void free_media(struct media *media)
 static void clear_pcm(struct http_server *server)
 {
     server->latest.audio = 0;
+    server->format.rate = 0;
+    server->format.channels = 0;
     for (unsigned i = 0; i < PCM_PERIODS; i++)
         free_media(&server->pcm[i]);
 }
@@ -237,16 +259,20 @@ static bool wait_for_first_frame(struct client *client, struct mkv_format *forma
         if (server->viewers++ == 0)
             server->generation++;
         client->generation = server->generation;
-        client->wants_audio = format != NULL;
-        if (client->wants_audio)
-            server->audio_viewers++;
+        if (format) {
+            if (server->audio_viewers++ == 0)
+                server->audio_generation++;
+            client->audio_generation = server->audio_generation;
+        }
         pthread_cond_broadcast(&server->changed);
-        while (capture_wanted(server, client->generation) && !server->video) {
+        while (!server->stopping && current_viewer(client) &&
+               (!server->video || (format && !server->latest.audio))) {
             if (!wait_for_viewer(client))
                 break;
         }
     }
-    bool ready = capture_wanted(server, client->generation) && server->video;
+    bool ready = !server->stopping && current_viewer(client) && server->video &&
+                 (!format || server->latest.audio);
     if (ready && format)
         *format = server->format;
     pthread_mutex_unlock(&server->mutex);
@@ -259,20 +285,30 @@ struct item {
     unsigned track;
 };
 
+static const struct media *next_pcm(const struct http_server *server, struct cursor *cursor)
+{
+    if (server->latest.audio - cursor->audio > PCM_PERIODS)
+        cursor->audio = server->latest.audio - PCM_PERIODS;
+    const int64_t earliest = now_ms() - PCM_MAX_DELAY_MS;
+    while (cursor->audio < server->latest.audio) {
+        const struct media *pcm = &server->pcm[cursor->audio % PCM_PERIODS];
+        if ((int64_t)pcm->timestamp >= earliest)
+            return pcm;
+        cursor->audio++;
+    }
+    return NULL;
+}
+
 /* JPEG readers share an immutable buffer. Small PCM blocks are copied per reader. */
 static struct item read_media(struct client *client, struct cursor *cursor, struct media *audio)
 {
     struct http_server *server = client->server;
     struct item item = {0};
     pthread_mutex_lock(&server->mutex);
-    while (capture_wanted(server, client->generation)) {
+    while (!server->stopping && current_viewer(client)) {
         struct jpeg_slot *jpeg = cursor->video != server->latest.video ? server->video : NULL;
-        const struct media *pcm = NULL;
-        if (audio && cursor->audio != server->latest.audio) {
-            if (server->latest.audio - cursor->audio > PCM_PERIODS)
-                cursor->audio = server->latest.audio - PCM_PERIODS;
-            pcm = &server->pcm[cursor->audio % PCM_PERIODS];
-        }
+        const struct media *pcm = audio && cursor->audio != server->latest.audio ?
+            next_pcm(server, cursor) : NULL;
         if (pcm && (!jpeg || pcm->timestamp <= jpeg->frame.timestamp)) {
             cursor->audio++;
             if (store_media(audio, pcm->data, pcm->length, pcm->timestamp) == 0)
@@ -428,20 +464,20 @@ static void release_client(struct client *client)
 {
     struct http_server *server = client->server;
     pthread_mutex_lock(&server->mutex);
-    if (server->viewers && client->generation == server->generation) {
+    if (current_viewer(client)) {
         server->viewers--;
-        if (client->wants_audio)
+        if (client->audio_generation)
             server->audio_viewers--;
         if (!server->viewers)
             clear_media(server);
-        else if (client->wants_audio && !server->audio_viewers)
+        else if (client->audio_generation && !server->audio_viewers)
             clear_pcm(server);
     }
     close(client->fd);
     client->fd = -1;
     client->generation = 0;
+    client->audio_generation = 0;
     client->next_peer_check = 0;
-    client->wants_audio = false;
     server->active_clients--;
     pthread_cond_broadcast(&server->changed);
     pthread_mutex_unlock(&server->mutex);
@@ -452,6 +488,10 @@ static void *serve_client(void *opaque)
     struct client *client = opaque;
     const int send_buffer = SEND_BUFFER_BYTES;
     setsockopt(client->fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer));
+#ifdef TCP_NOTSENT_LOWAT
+    const unsigned unsent = UNSENT_LOW_WATER_BYTES;
+    setsockopt(client->fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &unsent, sizeof(unsent));
+#endif
     serve_request(client);
     release_client(client);
     return NULL;
@@ -486,25 +526,46 @@ static void add_client(struct http_server *server, int fd)
         release_client(client);
 }
 
+static void request_stop(struct http_server *server)
+{
+    if (server->stopping)
+        return;
+    server->stopping = true;
+    for (unsigned i = 0; i < server->max_clients; i++) {
+        if (server->clients[i].fd >= 0)
+            shutdown(server->clients[i].fd, SHUT_RDWR);
+    }
+    notify_video(server);
+    const uint64_t wake = 1;
+    write(server->wake_accept, &wake, sizeof(wake));
+}
+
 static void *accept_clients(void *opaque)
 {
     struct http_server *server = opaque;
-    struct pollfd listener = { .fd = server->listener, .events = POLLIN };
-
+    struct pollfd sockets[] = {
+        { .fd = server->listener, .events = POLLIN },
+        { .fd = server->wake_accept, .events = POLLIN },
+        { .fd = server->signals, .events = POLLIN },
+    };
     for (;;) {
-        pthread_mutex_lock(&server->mutex);
-        bool stopping = server->stopping;
-        pthread_mutex_unlock(&server->mutex);
-        if (stopping)
+        int ready = poll(sockets, 3, -1);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready < 0 || sockets[1].revents || sockets[2].revents ||
+            !(sockets[0].revents & POLLIN))
             break;
 
-        int ready = poll(&listener, 1, 250);
-        if (ready <= 0)
-            continue;
         int fd = accept4(server->listener, NULL, NULL, SOCK_CLOEXEC);
         if (fd >= 0)
             add_client(server, fd);
     }
+    struct signalfd_siginfo signal_info;
+    while (read(server->signals, &signal_info, sizeof(signal_info)) > 0)
+        ;
+    pthread_mutex_lock(&server->mutex);
+    request_stop(server);
+    pthread_mutex_unlock(&server->mutex);
     return NULL;
 }
 
@@ -553,9 +614,34 @@ struct http_server *http_start(const char *address, unsigned port, bool audio, u
     pthread_condattr_destroy(&clock);
     if (error)
         goto destroy_mutex;
+
+    server->wake_accept = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (server->wake_accept < 0) {
+        error = errno;
+        goto destroy_conditions;
+    }
+    /* The listener handles termination even while the capture thread is idle. */
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, SIGTERM);
+    error = pthread_sigmask(SIG_BLOCK, &signals, &server->original_mask);
+    if (error)
+        goto close_wakeup;
+    server->signals = signalfd(-1, &signals, SFD_CLOEXEC | SFD_NONBLOCK);
+    if (server->signals < 0) {
+        error = errno;
+        goto restore_mask;
+    }
     error = pthread_create(&server->accept_thread, NULL, accept_clients, server);
     if (!error)
         return server;
+    close(server->signals);
+restore_mask:
+    pthread_sigmask(SIG_SETMASK, &server->original_mask, NULL);
+close_wakeup:
+    close(server->wake_accept);
+destroy_conditions:
     pthread_cond_destroy(&server->video_changed);
     pthread_cond_destroy(&server->changed);
 destroy_mutex:
@@ -572,8 +658,8 @@ free_server:
 uint64_t http_wait_for_capture(struct http_server *server)
 {
     pthread_mutex_lock(&server->mutex);
-    if (!server->stopping && !server->viewers)
-        wait_for_change(server, &server->changed);
+    while (!server->stopping && !server->viewers)
+        pthread_cond_wait(&server->changed, &server->mutex);
     uint64_t generation = capture_wanted(server, server->generation) ? server->generation : 0;
     pthread_mutex_unlock(&server->mutex);
     return generation;
@@ -636,12 +722,51 @@ int http_publish(const struct http_capture *capture, const void *jpeg, size_t le
     return result;
 }
 
-void http_publish_pcm(void *opaque, const void *pcm, size_t length)
+uint64_t http_audio_requested(const struct http_capture *capture)
 {
-    const struct http_capture *capture = opaque;
     struct http_server *server = capture->server;
     pthread_mutex_lock(&server->mutex);
-    if (server->audio_viewers && capture_wanted(server, capture->generation)) {
+    uint64_t generation = capture_wanted(server, capture->generation) && server->audio_viewers ?
+        server->audio_generation : 0;
+    pthread_mutex_unlock(&server->mutex);
+    return generation;
+}
+
+bool http_audio_setup(const struct http_audio *audio, unsigned rate, unsigned channels)
+{
+    struct http_server *server = audio->capture->server;
+    pthread_mutex_lock(&server->mutex);
+    bool wanted = audio_wanted(server, audio);
+    if (wanted) {
+        server->format.rate = rate;
+        server->format.channels = channels;
+    }
+    pthread_mutex_unlock(&server->mutex);
+    return wanted;
+}
+
+void http_audio_failed(const struct http_audio *audio)
+{
+    struct http_server *server = audio->capture->server;
+    pthread_mutex_lock(&server->mutex);
+    if (audio_wanted(server, audio)) {
+        server->viewers -= server->audio_viewers;
+        server->audio_viewers = 0;
+        if (server->viewers)
+            clear_pcm(server);
+        else
+            clear_media(server);
+        pthread_cond_broadcast(&server->changed);
+    }
+    pthread_mutex_unlock(&server->mutex);
+}
+
+void http_publish_pcm(void *opaque, const void *pcm, size_t length)
+{
+    const struct http_audio *audio = opaque;
+    struct http_server *server = audio->capture->server;
+    pthread_mutex_lock(&server->mutex);
+    if (audio_wanted(server, audio)) {
         struct media *slot = &server->pcm[server->latest.audio % PCM_PERIODS];
         if (store_media(slot, pcm, length, (uint64_t)now_ms()) == 0) {
             server->latest.audio++;
@@ -654,17 +779,15 @@ void http_publish_pcm(void *opaque, const void *pcm, size_t length)
 void http_stop(struct http_server *server)
 {
     pthread_mutex_lock(&server->mutex);
-    server->stopping = true;
-    for (unsigned i = 0; i < server->max_clients; i++) {
-        if (server->clients[i].fd >= 0)
-            shutdown(server->clients[i].fd, SHUT_RDWR);
-    }
-    notify_video(server);
+    request_stop(server);
     while (server->active_clients)
         pthread_cond_wait(&server->changed, &server->mutex);
     clear_media(server);
     pthread_mutex_unlock(&server->mutex);
     pthread_join(server->accept_thread, NULL);
+    close(server->signals);
+    close(server->wake_accept);
+    pthread_sigmask(SIG_SETMASK, &server->original_mask, NULL);
     close(server->listener);
     pthread_cond_destroy(&server->video_changed);
     pthread_cond_destroy(&server->changed);
