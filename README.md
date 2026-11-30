@@ -42,7 +42,7 @@ HTTP 服务启动时等待媒体请求。第一次请求 `/stream.mjpg`、`/snap
 
 ## Docker 后台运行
 
-下面使用支持按需采集的预览版镜像。把 `192.168.1.1` 替换为宿主机的 LAN 地址。默认选择第一台 UVC 摄像头，也可追加 `--device VID:PID` 指定设备。
+把 `192.168.1.1` 替换为宿主机的 LAN 地址。默认选择第一台 UVC 摄像头，也可追加 `--device VID:PID` 指定设备。
 
 ```sh
 docker run -d --name uvc-mjpeg --restart unless-stopped \
@@ -50,7 +50,7 @@ docker run -d --name uvc-mjpeg --restart unless-stopped \
   --mount type=bind,src=/dev/bus/usb,dst=/dev/bus/usb,readonly \
   --device-cgroup-rule 'c 189:* rw' \
   --publish 192.168.1.1:18082:8080 \
-  ghcr.io/ysway/openwrt-uvc-mjpeg:v0.1.3-rc.3 --bind 0.0.0.0 --audio
+  ghcr.io/ysway/openwrt-uvc-mjpeg:v0.1.3 --bind 0.0.0.0 --audio
 ```
 
 浏览器打开 `http://192.168.1.1:18082/` 可看画面。用 VLC 或 FFplay 打开 `http://192.168.1.1:18082/av.mkv` 可同时听麦克风。HTTP 无鉴权，可将发布地址绑定到 `127.0.0.1` 并通过 SSH 转发访问。
